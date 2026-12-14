@@ -1,8 +1,8 @@
 # ⇄ SWAP STRIKE
 
-[![make.fun bounty](https://img.shields.io/badge/make.fun-best--turn--based--tactics--game--20261213--1600-7c3aed)](https://make.fun/c/best-turn-based-tactics-game-20261213-1600)
-[![prize $100](https://img.shields.io/badge/prize-%24100%20%C2%B7%2050%20places-green)](https://make.fun/c/best-turn-based-tactics-game-20261213-1600)
-[![ends 2026-12-14 16:00 UTC](https://img.shields.io/badge/ends-2026--12--14%2016%3A00%20UTC-orange)](https://make.fun/c/best-turn-based-tactics-game-20261213-1600)
+[![make.fun · best-turn-based-tactics-game-20261213-1600](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
+[![rank](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600/finobug/swap-strike-fresh-20261214/rank.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
+[![reward](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600/finobug/swap-strike-fresh-20261214/reward.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
 
 A turn-based tactics game where **every attack trades places**. Melee, arrows at
 range 5, killing blows, healing, and enemy strikes — all of them swap the
