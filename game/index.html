@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SWAP STRIKE — every attack trades places</title>
+<style>
+  html,body{margin:0;padding:0;background:#0a0f22;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:"Segoe UI",Arial,sans-serif}
+  canvas{width:min(100vw,177.78vh);height:auto;display:block;box-shadow:0 0 60px #000a;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+"use strict";
+/* SWAP STRIKE — a turn-based tactics game where EVERY attack swaps the
+   attacker's tile with the target's tile: melee, arrows, killing blows,
+   healing, and enemy attacks alike. Position is the weapon: steal the
+   enemy's cover, dump them on lava, swap a wounded hero to safety. */
+
+// ---------- board geometry ----------
+const W=1280,H=720,COLS=9,ROWS=7,TILE=74;
+const BX=28,BY=118,PANEL_X=712,PANEL_W=540;
+const cv=document.getElementById("game"),ctx=cv.getContext("2d");
+const tileCx=x=>BX+x*TILE+TILE/2, tileCy=y=>BY+y*TILE+TILE/2;
+const key=(x,y)=>x+","+y, dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const inBoard=(x,y)=>x>=0&&y>=0&&x<COLS&&y<ROWS;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+// ---------- terrain legend ----------
+// . floor   # wall (blocks move + shots)   C cover (-2 dmg taken)
+// L lava (2 dmg on landing)   H high ground (+1 dmg dealt)   + spring (+3 heal on landing)
+const TERRAIN_NAME={".":"Floor","#":"Wall","C":"Cover","L":"Lava","H":"High ground","+":"Spring"};
+
+// ---------- heroes & enemies ----------
+const HERO_DEFS=[
+ {kind:"bram",name:"Bram", title:"Blade",    hp:16,move:3,minR:1,maxR:1,dmg:5,color:"#38e1ff",dark:"#0e6e8c",
+  ability:"Anchor Slam", abilityText:"+3 damage, still swaps", abilityDmg:3},
+ {kind:"lyra",name:"Lyra", title:"Longbow",  hp:11,move:3,minR:2,maxR:3,dmg:4,color:"#3ddc84",dark:"#177a45",
+  ability:"Piercing Swap", abilityText:"range 2-5, +1 damage, swaps", abilityDmg:1,abilityMaxR:5},
+ {kind:"pip", name:"Pip",  title:"Sparksage",hp:10,move:4,minR:1,maxR:2,dmg:3,color:"#ffb020",dark:"#9c6503",
+  ability:"Mend Swap", abilityText:"heal an ally 5 and swap tiles", mend:true},
+];
+const ENEMY_DEFS={
+ husk:  {name:"Husk",   hp:9, move:3,minR:1,maxR:1,dmg:3,color:"#ff5468",dark:"#8c1f30"},
+ spitter:{name:"Spitter",hp:7, move:2,minR:2,maxR:3,dmg:3,color:"#c86bff",dark:"#6d2b9e"},
+ brute: {name:"Brute",  hp:17,move:2,minR:1,maxR:1,dmg:5,color:"#ff8a3d",dark:"#96500f"},
+ warden:{name:"WARDEN", hp:30,move:2,minR:1,maxR:2,dmg:6,color:"#ff2e4d",dark:"#7a0e24",boss:true},
+};
+
+// ---------- missions ----------
+const MISSIONS=[
+ {name:"Gatehouse Yard", objective:"Defeat all 4 foes. Every attack swaps places!",
+  map:[".........",
+       "..C...C..",
+       "....#....",
+       ".H..#..H.",
+       "....#....",
+       "..C...C..",
+       "....+...."],
+  heroes:[[1,5],[0,3],[1,1]],
+  foes:[["husk",7,1],["husk",7,5],["spitter",8,3],["husk",6,3]]},
+ {name:"Lava Foundry", objective:"Steal cover, dump foes on lava. Defeat all 5!",
+  map:["..C...C..",
+       "....L....",
+       ".#..L..#.",
+       ".H.LLL.H.",
+       ".#..L..#.",
+       "....L....",
+       "..C.+.C.."],
+  heroes:[[1,6],[0,3],[1,0]],
+  foes:[["husk",7,0],["brute",7,3],["spitter",8,1],["husk",7,6],["spitter",8,5]]},
+ {name:"The Warden's Court", objective:"Break the WARDEN. He summons Husks and enrages!",
+  map:[".C.....C.",
+       "...#.#...",
+       ".H..C..H.",
+       "....+....",
+       ".H..C..H.",
+       "...#.#...",
+       ".C..L..C."],
+  heroes:[[1,5],[0,3],[1,1]],
+  foes:[["warden",7,3],["husk",6,1],["spitter",8,3],["husk",6,5]]},
+];
+
+// ---------- game state ----------
+const G={
+ screen:"title", mission:0, round:1, phase:"player", busy:false, gen:0,
+ units:[], selected:null, movedFrom:null, abilityMode:false,
+ hover:null, cursor:{x:1,y:3}, usingKeys:false,
+ log:[], intents:new Map(), particles:[], floaters:[], buttons:[],
+ kills:0, swaps:0, muted:false, banner:null, shake:0, startedAt:0,
+};
+let nextId=1;
+function makeUnit(def,side,x,y){
+ return {id:nextId++,kind:def.kind||"",name:def.name,title:def.title||"",side,x,y,rx:x,ry:y,
+  hp:def.hp,maxhp:def.hp,move:def.move,minR:def.minR,maxR:def.maxR,dmg:def.dmg,
+  color:def.color,dark:def.dark,boss:!!def.boss,alive:true,acted:false,moved:false,
+  ability:def.ability||"",abilityText:def.abilityText||"",abilityDmg:def.abilityDmg||0,
+  abilityMaxR:def.abilityMaxR||0,mend:!!def.mend,cd:0,flash:0};
+}
+const heroes=()=>G.units.filter(u=>u.side==="hero"&&u.alive);
+const foes=()=>G.units.filter(u=>u.side==="foe"&&u.alive);
+const unitAt=(x,y)=>G.units.find(u=>u.alive&&u.x===x&&u.y===y)||null;
+const terrainAt=(x,y)=>MISSIONS[G.mission].map[y][x];
+function logLine(s){G.log.push(s);if(G.log.length>6)G.log.shift();}
+
+// ---------- tiny WebAudio synth (optional, M to mute) ----------
+let audioCtx=null;
+function beep(freq,dur,type,vol,slideTo){
+ if(G.muted)return;
+ try{
+  audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+  const t=audioCtx.currentTime,o=audioCtx.createOscillator(),g=audioCtx.createGain();
+  o.type=type||"sine";o.frequency.setValueAtTime(freq,t);
+  if(slideTo)o.frequency.exponentialRampToValueAtTime(slideTo,t+dur);
+  g.gain.setValueAtTime(vol||0.08,t);g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g).connect(audioCtx.destination);o.start(t);o.stop(t+dur);
+ }catch(e){/* audio is optional */}
+}
+const sfx={
+ select:()=>beep(660,0.07,"triangle",0.05),
+ move:()=>beep(330,0.12,"triangle",0.04,440),
+ swap:()=>{beep(300,0.28,"sawtooth",0.05,900);beep(900,0.28,"sawtooth",0.035,300);},
+ hit:()=>beep(140,0.16,"square",0.09,70),
+ heal:()=>{beep(523,0.14,"sine",0.07);setTimeout(()=>beep(784,0.2,"sine",0.07),90);},
+ die:()=>beep(220,0.4,"sawtooth",0.07,40),
+ win:()=>[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,0.25,"triangle",0.08),i*130)),
+ lose:()=>[392,330,262,196].forEach((f,i)=>setTimeout(()=>beep(f,0.3,"triangle",0.08),i*160)),
+};
+
+// ---------- movement: BFS reachable tiles + paths ----------
+function reachableTiles(u){
+ const seen=new Map([[key(u.x,u.y),{x:u.x,y:u.y,cost:0,prev:null}]]);
+ const queue=[{x:u.x,y:u.y,cost:0}];
+ while(queue.length){
+  const cur=queue.shift();
+  if(cur.cost>=u.move)continue;
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+   const x=cur.x+dx,y=cur.y+dy;
+   if(!inBoard(x,y)||seen.has(key(x,y)))continue;
+   if(terrainAt(x,y)==="#")continue;
+   const occ=unitAt(x,y);
+   if(occ&&occ.side!==u.side)continue;          // foes block the way, allies let you pass
+   seen.set(key(x,y),{x,y,cost:cur.cost+1,prev:key(cur.x,cur.y)});
+   queue.push({x,y,cost:cur.cost+1});
+  }
+ }
+ for(const[k,t]of seen){const occ=unitAt(t.x,t.y);if(occ&&occ!==u)seen.delete(k);} // cannot end on a unit
+ return seen;
+}
+function pathTo(reach,x,y){
+ const path=[];let k=key(x,y);
+ while(k){const t=reach.get(k);if(!t)break;path.unshift({x:t.x,y:t.y});k=t.prev;}
+ return path;
+}
+// walls block ranged shots (melee always connects)
+function lineOfSight(a,b){
+ if(dist(a,b)<=1)return true;
+ let x=a.x,y=a.y;const dx=Math.abs(b.x-a.x),dy=Math.abs(b.y-a.y);
+ const sx=a.x<b.x?1:-1,sy=a.y<b.y?1:-1;let err=dx-dy,guard=0;
+ while(!(x===b.x&&y===b.y)&&guard++<40){
+  const e2=2*err;
+  if(e2>-dy){err-=dy;x+=sx;}
+  if(e2<dx){err+=dx;y+=sy;}
+  if(x===b.x&&y===b.y)break;
+  if(terrainAt(x,y)==="#")return false;
+ }
+ return true;
+}
+function attackRange(u,useAbility){
+ return {min:u.minR,max:useAbility&&u.abilityMaxR?u.abilityMaxR:u.maxR};
+}
+function canAttackFrom(u,from,target,useAbility){
+ const r=attackRange(u,useAbility),d=Math.abs(from.x-target.x)+Math.abs(from.y-target.y);
+ return d>=r.min&&d<=r.max&&lineOfSight(from,target);
+}
+function legalTargets(u,useAbility){
+ if(useAbility&&u.mend)return heroes().filter(h=>h!==u&&canAttackFrom(u,u,h,false));
+ const pool=u.side==="hero"?foes():heroes();
+ return pool.filter(t=>canAttackFrom(u,u,t,useAbility));
+}
+// ---------- damage model: every modifier is previewed to the player ----------
+function damagePreview(att,target,useAbility){
+ const parts=[{label:"base",v:att.dmg+(useAbility?att.abilityDmg:0)}];
+ if(terrainAt(att.x,att.y)==="H")parts.push({label:"high ground",v:1});
+ const pincers=G.units.filter(o=>o.alive&&o!==att&&o.side===att.side&&dist(o,target)===1);
+ if(pincers.length)parts.push({label:"pincer",v:2});
+ if(att.boss&&att.hp<=att.maxhp/2)parts.push({label:"enraged",v:2});
+ if(terrainAt(target.x,target.y)==="C")parts.push({label:"target in cover",v:-2});
+ const total=Math.max(1,parts.reduce((s,p)=>s+p.v,0));
+ return {total,parts,kills:total>=target.hp};
+}
+// landing effects after a swap: lava burns, springs heal — for BOTH units
+function landingEffect(u,events){
+ if(!u.alive)return;
+ const t=terrainAt(u.x,u.y);
+ if(t==="L"){u.hp-=2;events.push(u.name+" lands on LAVA (-2)");addFloater(u,"-2 lava","#ff8a3d");checkDeath(u,events);}
+ else if(t==="+"&&u.hp<u.maxhp){const h=Math.min(3,u.maxhp-u.hp);u.hp+=h;events.push(u.name+" lands on a spring (+"+h+")");addFloater(u,"+"+h,"#3ddc84");}
+}
+function checkDeath(u,events){
+ if(u.alive&&u.hp<=0){u.hp=0;u.alive=false;events.push(u.name+" is defeated!");if(u.side==="foe")G.kills++;}
+}
+/* THE CORE RULE. One attack = damage + the two units trade tiles.
+   Applies to melee, archers at range 5, killing blows (the attacker still
+   takes the dead target's tile), Pip's healing, and every enemy attack. */
+function applySwapStrike(att,target,useAbility){
+ const events=[];
+ let dealt=0;
+ if(useAbility&&att.mend){
+  const h=Math.min(5,target.maxhp-target.hp);target.hp+=h;dealt=-h;
+  events.push(att.name+" mends "+target.name+" (+"+h+") and swaps tiles ⇄");
+  addFloater(target,"+"+h,"#3ddc84");
+ }else{
+  const pv=damagePreview(att,target,useAbility);
+  dealt=pv.total;target.hp-=pv.total;target.flash=1;
+  events.push(att.name+" hits "+target.name+" for "+pv.total+" and they SWAP places ⇄");
+  addFloater(target,"-"+pv.total,"#ffffff");
+ }
+ const ax=att.x,ay=att.y;
+ att.x=target.x;att.y=target.y;target.x=ax;target.y=ay;   // <-- the swap, always
+ G.swaps++;
+ checkDeath(target,events);
+ landingEffect(att,events);
+ if(target.alive)landingEffect(target,events);
+ if(useAbility)att.cd=3;
+ return {events,dealt};
+}
+function addFloater(u,text,color){
+ G.floaters.push({x:tileCx(u.rx),y:tileCy(u.ry)-44,text,color,t0:performance.now()});
+}
+function burst(x,y,color,n){
+ for(let i=0;i<(n||14);i++){
+  const a=Math.random()*Math.PI*2,s=0.6+Math.random()*2.2;
+  G.particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-0.6,life:1,color,r:2+Math.random()*3});
+ }
+}
+
+// ---------- animation helpers ----------
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function tween(dur,fn){
+ return new Promise(res=>{
+  const t0=performance.now();
+  (function step(now){
+   const p=clamp((now-t0)/dur,0,1);
+   fn(p<0.5?2*p*p:1-Math.pow(-2*p+2,2)/2,p);
+   if(p<1)requestAnimationFrame(step);else res();
+  })(t0);
+ });
+}
+async function animateMove(u,path){
+ if(path.length<2)return;
+ sfx.move();
+ for(let i=1;i<path.length;i++){
+  const from={x:u.rx,y:u.ry},to=path[i];
+  await tween(110,e=>{u.rx=from.x+(to.x-from.x)*e;u.ry=from.y+(to.y-from.y)*e;});
+ }
+ u.rx=u.x;u.ry=u.y;
+}
+/* The signature animation: attacker lunges, then BOTH units arc across each
+   other on crossing trails with a big ⇄ between them, trading tiles. */
+async function animateSwapStrike(att,target,useAbility){
+ const ax=att.x,ay=att.y,tx=target.x,ty=target.y;
+ await tween(150,e=>{att.rx=ax+(tx-ax)*0.28*e;att.ry=ay+(ty-ay)*0.28*e;});
+ sfx.swap();
+ const result=applySwapStrike(att,target,useAbility);
+ if(useAbility&&att.mend)sfx.heal();else sfx.hit();
+ if(!target.alive)sfx.die();
+ G.shake=6;
+ burst(tileCx(tx),tileCy(ty),att.color,16);
+ burst(tileCx(ax),tileCy(ay),target.color,16);
+ const aFrom={x:att.rx,y:att.ry};
+ await tween(460,(e,raw)=>{
+  const arc=Math.sin(raw*Math.PI)*0.55;
+  att.rx=aFrom.x+(tx-aFrom.x)*e;   att.ry=aFrom.y+(ty-aFrom.y)*e-arc;
+  target.rx=tx+(ax-tx)*e;          target.ry=ty+(ay-ty)*e+arc*0.4;
+  if(raw>0.05&&raw<0.95){
+   G.particles.push({x:tileCx(att.rx),y:tileCy(att.ry),vx:0,vy:0.2,life:0.7,color:att.color,r:4});
+   G.particles.push({x:tileCx(target.rx),y:tileCy(target.ry),vx:0,vy:0.2,life:0.7,color:target.color,r:4});
+  }
+ });
+ att.rx=att.x;att.ry=att.y;target.rx=target.x;target.ry=target.y;
+ result.events.forEach(logLine);
+ await sleep(160);
+ return result;
+}
+// ---------- enemy AI: it plays by the same swap rule, and shows its intent ----------
+function evaluateEnemyPlan(u){
+ let best=null;
+ const reach=reachableTiles(u);
+ for(const tile of reach.values()){
+  for(const hero of heroes()){
+   if(!canAttackFrom(u,tile,hero,false))continue;
+   const ghost={...u,x:tile.x,y:tile.y};
+   const pv=damagePreview(ghost,hero,false);
+   let score=pv.total*10+(pv.kills?60:0);
+   if(terrainAt(hero.x,hero.y)==="C")score+=8;        // steal the hero's cover
+   if(terrainAt(tile.x,tile.y)==="L")score+=14;       // hero gets dumped on lava
+   if(terrainAt(tile.x,tile.y)==="H")score-=4;        // hero would land on high ground
+   if(terrainAt(tile.x,tile.y)==="+")score-=6;        // hero would land on a spring
+   score-=tile.cost;
+   if(!best||score>best.score)best={score,tile,target:hero,dmg:pv.total,kills:pv.kills};
+  }
+ }
+ if(best)return {...best,path:pathTo(reach,best.tile.x,best.tile.y)};
+ // no shot: advance on the nearest hero, preferring cover
+ let moveBest=null;
+ for(const tile of reach.values()){
+  const d=Math.min(...heroes().map(h=>Math.abs(h.x-tile.x)+Math.abs(h.y-tile.y)));
+  let score=-d*10-tile.cost+(terrainAt(tile.x,tile.y)==="C"?5:0)-(terrainAt(tile.x,tile.y)==="L"?20:0);
+  if(!moveBest||score>moveBest.score)moveBest={score,tile};
+ }
+ return {score:0,tile:moveBest.tile,target:null,dmg:0,path:pathTo(reach,moveBest.tile.x,moveBest.tile.y)};
+}
+function refreshIntents(){
+ G.intents.clear();
+ if(G.phase!=="player")return;
+ for(const f of foes())G.intents.set(f.id,evaluateEnemyPlan(f));
+}
+// ---------- mission flow ----------
+function startMission(idx,keepHeroes){
+ G.mission=idx;G.round=1;G.phase="player";G.busy=false;G.gen++;
+ G.selected=null;G.movedFrom=null;G.abilityMode=false;G.log=[];
+ const m=MISSIONS[idx];
+ const oldHp={};if(keepHeroes)for(const h of G.units)if(h.side==="hero")oldHp[h.kind]=h.hp;
+ G.units=[];
+ m.heroes.forEach((pos,i)=>{
+  const h=makeUnit(HERO_DEFS[i],"hero",pos[0],pos[1]);
+  if(keepHeroes&&oldHp[h.kind])h.hp=clamp(oldHp[h.kind]+6,1,h.maxhp);
+  G.units.push(h);
+ });
+ for(const[kind,x,y]of m.foes){
+  const f=makeUnit({...ENEMY_DEFS[kind],kind},"foe",x,y);
+  G.units.push(f);
+ }
+ G.screen="battle";G.startedAt=performance.now();
+ logLine("Mission "+(idx+1)+": "+m.name);
+ logLine("Every attack swaps tiles — even arrows, even kills.");
+ refreshIntents();
+ showBanner("MISSION "+(idx+1),m.name+" — "+m.objective);
+}
+function showBanner(big,small){G.banner={big,small,t0:performance.now()};}
+function checkBattleEnd(){
+ if(!heroes().length){G.screen="defeat";sfx.lose();return true;}
+ if(!foes().length){
+  if(G.mission>=MISSIONS.length-1){G.screen="victory";sfx.win();}
+  else{G.screen="clear";sfx.win();}
+  return true;
+ }
+ return false;
+}
+async function heroAttack(target){
+ const u=G.selected;if(!u||G.busy)return;
+ G.busy=true;G.abilityMode=false;
+ await animateSwapStrike(u,target,G.abilityModeUsed);
+ u.acted=true;G.selected=null;G.movedFrom=null;G.busy=false;
+ refreshIntents();
+ if(!checkBattleEnd()&&heroes().every(h=>h.acted))endPlayerPhase();
+}
+async function endPlayerPhase(){
+ if(G.busy||G.phase!=="player")return;
+ G.phase="enemy";G.selected=null;G.intents.clear();
+ logLine("— Enemy phase: their attacks swap too! —");
+ const gen=G.gen;
+ await sleep(450);
+ // the Warden summons on even rounds
+ const warden=foes().find(f=>f.boss);
+ if(warden&&G.round%2===0&&foes().length<5){
+  const spot=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,-1]]
+   .map(([dx,dy])=>({x:warden.x+dx,y:warden.y+dy}))
+   .find(p=>inBoard(p.x,p.y)&&terrainAt(p.x,p.y)!=="#"&&!unitAt(p.x,p.y));
+  if(spot){
+   const husk=makeUnit({...ENEMY_DEFS.husk,kind:"husk"},"foe",spot.x,spot.y);
+   G.units.push(husk);burst(tileCx(spot.x),tileCy(spot.y),"#ff2e4d",22);
+   logLine("The WARDEN summons a Husk!");sfx.die();await sleep(500);
+  }
+ }
+ for(const f of foes()){
+  if(gen!==G.gen||G.screen!=="battle")return;
+  const plan=evaluateEnemyPlan(f);
+  if(plan.path.length>1){const dest=plan.path[plan.path.length-1];f.x=dest.x;f.y=dest.y;await animateMove(f,plan.path);}
+  if(plan.target&&plan.target.alive&&canAttackFrom(f,f,plan.target,false)){
+   logLine(f.name+" strikes "+plan.target.name+" — swap!");
+   await animateSwapStrike(f,plan.target,false);
+  }else if(plan.path.length>1)logLine(f.name+" advances.");
+  if(checkBattleEnd())return;
+  await sleep(220);
+ }
+ G.round++;
+ for(const u of G.units){u.acted=false;u.moved=false;if(u.cd>0)u.cd--;}
+ G.phase="player";refreshIntents();
+ logLine("— Round "+G.round+": your move. Intents updated. —");
+}
+function waitHero(){
+ const u=G.selected;if(!u)return;
+ u.acted=true;G.selected=null;G.movedFrom=null;G.abilityMode=false;sfx.select();
+ refreshIntents();
+ if(heroes().every(h=>h.acted))endPlayerPhase();
+}
+
+// ---------- rendering ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function text(s,x,y,size,color,align,weight){
+ ctx.fillStyle=color;ctx.font=(weight||"bold")+" "+size+"px 'Segoe UI',Arial,sans-serif";
+ ctx.textAlign=align||"left";ctx.textBaseline="middle";ctx.fillText(s,x,y);
+}
+function drawBackground(now){
+ const g=ctx.createLinearGradient(0,0,0,H);
+ g.addColorStop(0,"#141d3d");g.addColorStop(1,"#0a0f22");
+ ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ ctx.fillStyle="#ffffff10";
+ for(let i=0;i<70;i++){const x=(i*173)%W,y=(i*97)%H;ctx.fillRect(x,y,2,2);}
+}
+function drawTopBar(){
+ text("⇄ SWAP STRIKE",28,34,36,"#ffffff");
+ text("EVERY ATTACK TRADES PLACES",30,72,16,"#38e1ff");
+ const m=MISSIONS[G.mission];
+ text("MISSION "+(G.mission+1)+"/3 · "+m.name.toUpperCase(),1252,30,22,"#ffb020","right");
+ text(m.objective,1252,60,16,"#c9d6ff","right","normal");
+ text(G.phase==="player"?"YOUR PHASE — Round "+G.round:"ENEMY PHASE — Round "+G.round,
+      640,34,22,G.phase==="player"?"#3ddc84":"#ff5468","center");
+ text("swaps so far: "+G.swaps+"   foes down: "+G.kills,640,64,15,"#8fa3d9","center","normal");
+ // turn order strip: heroes act, then foes — acted units dim
+ let x=430;const y=88;
+ text("TURN ORDER",x-8,y,12,"#8fa3d9","right");
+ for(const u of[...heroes(),...foes()]){
+  const w=u.boss?86:64;
+  rr(x,y-11,w,22,11);
+  ctx.fillStyle=u.acted||(u.side==="foe"&&G.phase==="player")?"#232f57":u.dark;ctx.fill();
+  ctx.strokeStyle=G.selected===u?"#ffffff":u.color;ctx.lineWidth=G.selected===u?3:1.5;ctx.stroke();
+  text(u.name+" "+u.hp,x+w/2,y+1,12,u.acted?"#7183b3":"#ffffff","center");
+  x+=w+6;if(x>1240)break;
+ }
+}
+function drawTerrainTile(x,y,now){
+ const px=BX+x*TILE,py=BY+y*TILE,t=terrainAt(x,y);
+ ctx.fillStyle=(x+y)%2?"#22315e":"#1c2a52";
+ if(t==="L")ctx.fillStyle="#5e1f14";if(t==="+")ctx.fillStyle="#14402e";
+ if(t==="H")ctx.fillStyle="#3a3a20";if(t==="C")ctx.fillStyle="#243a4d";
+ rr(px+2,py+2,TILE-4,TILE-4,9);ctx.fill();
+ ctx.strokeStyle="#ffffff14";ctx.lineWidth=1;ctx.stroke();
+ const cx=px+TILE/2,cy=py+TILE/2;
+ if(t==="#"){
+  ctx.fillStyle="#46538a";rr(px+10,py+16,TILE-20,TILE-22,6);ctx.fill();
+  ctx.fillStyle="#5a6aa8";rr(px+10,py+10,TILE-20,16,6);ctx.fill();
+  ctx.strokeStyle="#2c3763";ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(px+16,py+38);ctx.lineTo(px+TILE-16,py+38);
+  ctx.moveTo(cx,py+26);ctx.lineTo(cx,py+38);ctx.moveTo(cx-14,py+38);ctx.lineTo(cx-14,py+TILE-12);ctx.stroke();
+ }else if(t==="C"){
+  ctx.fillStyle="#7a5a33";rr(px+14,py+34,46,26,4);ctx.fill();
+  ctx.fillStyle="#966f3f";rr(px+20,py+18,34,22,4);ctx.fill();
+  text("COVER",cx,py+13,11,"#ffd9a0","center");
+ }else if(t==="L"){
+  ctx.fillStyle="#ff6a2a";
+  for(let i=0;i<4;i++){
+   const bx=px+16+((i*29+((now/40+i*13)%17))%44),by=py+18+((i*23)%38);
+   ctx.beginPath();ctx.arc(bx,by,5+2*Math.sin(now/300+i),0,7);ctx.fill();
+  }
+  text("LAVA -2",cx,py+TILE-11,11,"#ffb020","center");
+ }else if(t==="H"){
+  ctx.strokeStyle="#e8d44d";ctx.lineWidth=4;
+  for(const off of[-12,2]){ctx.beginPath();ctx.moveTo(cx-16,cy+off+8);ctx.lineTo(cx,cy+off-6);ctx.lineTo(cx+16,cy+off+8);ctx.stroke();}
+  text("HIGH +1",cx,py+13,11,"#e8d44d","center");
+ }else if(t==="+"){
+  ctx.fillStyle="#3ddc84";
+  ctx.fillRect(cx-5,cy-16,10,32);ctx.fillRect(cx-16,cy-5,32,10);
+  text("SPRING +3",cx,py+TILE-11,11,"#3ddc84","center");
+ }
+}
+function drawUnitShape(u,cx,cy,s,now){
+ ctx.save();ctx.translate(cx,cy);ctx.scale(s,s);
+ ctx.fillStyle=u.dark;ctx.strokeStyle=u.color;ctx.lineWidth=3;
+ const bob=Math.sin(now/420+u.id*1.7)*1.6;ctx.translate(0,bob);
+ if(u.kind==="bram"){           // shield + sword knight
+  ctx.beginPath();ctx.moveTo(-13,-18);ctx.lineTo(13,-18);ctx.lineTo(13,4);ctx.quadraticCurveTo(13,20,0,26);
+  ctx.quadraticCurveTo(-13,20,-13,4);ctx.closePath();ctx.fill();ctx.stroke();
+  ctx.strokeStyle="#ffffff";ctx.lineWidth=4;
+  ctx.beginPath();ctx.moveTo(10,-24);ctx.lineTo(24,-38);ctx.stroke();
+  ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(0,-8,6,0,7);ctx.fill();
+ }else if(u.kind==="lyra"){     // hooded archer with bow
+  ctx.beginPath();ctx.arc(0,-12,12,Math.PI,0);ctx.lineTo(12,22);ctx.lineTo(-12,22);ctx.closePath();ctx.fill();ctx.stroke();
+  ctx.strokeStyle="#d9a45b";ctx.lineWidth=4;
+  ctx.beginPath();ctx.arc(14,-4,20,-1.2,1.2);ctx.stroke();
+  ctx.strokeStyle="#fff";ctx.lineWidth=1.6;
+  ctx.beginPath();ctx.moveTo(21,-22);ctx.lineTo(21,14);ctx.stroke();
+  ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(0,-12,5.5,0,7);ctx.fill();
+ }else if(u.kind==="pip"){      // pointed-hat sparksage with orb
+  ctx.beginPath();ctx.moveTo(0,-34);ctx.lineTo(15,-6);ctx.lineTo(-15,-6);ctx.closePath();ctx.fill();ctx.stroke();
+  ctx.fillStyle=u.dark;rr(-12,-4,24,27,8);ctx.fill();ctx.stroke();
+  ctx.fillStyle="#ffe27a";ctx.beginPath();ctx.arc(17,2,7,0,7);ctx.fill();
+  ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(0,4,5.5,0,7);ctx.fill();
+ }else if(u.kind==="spitter"){  // bulbous venom sac
+  ctx.beginPath();ctx.ellipse(0,4,17,20,0,0,7);ctx.fill();ctx.stroke();
+  ctx.fillStyle=u.color;ctx.beginPath();ctx.arc(0,-14,9,0,7);ctx.fill();
+  ctx.fillStyle="#0a0f22";ctx.beginPath();ctx.arc(-4,-15,2.6,0,7);ctx.arc(5,-15,2.6,0,7);ctx.fill();
+ }else if(u.kind==="brute"||u.kind==="warden"){ // hulking brute / horned boss
+  const big=u.boss?1.22:1.05;ctx.scale(big,big);
+  rr(-19,-14,38,38,12);ctx.fill();ctx.stroke();
+  ctx.strokeStyle="#f2e6c9";ctx.lineWidth=5;
+  ctx.beginPath();ctx.moveTo(-14,-16);ctx.quadraticCurveTo(-28,-30,-24,-40);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(14,-16);ctx.quadraticCurveTo(28,-30,24,-40);ctx.stroke();
+  ctx.fillStyle="#ffd23d";ctx.beginPath();ctx.arc(-7,-6,3.4,0,7);ctx.arc(7,-6,3.4,0,7);ctx.fill();
+  if(u.boss){ctx.fillStyle="#ffd23d";ctx.beginPath();
+   ctx.moveTo(-12,-24);ctx.lineTo(-8,-36);ctx.lineTo(-3,-26);ctx.lineTo(2,-38);ctx.lineTo(7,-26);ctx.lineTo(12,-36);ctx.lineTo(13,-23);ctx.closePath();ctx.fill();}
+ }else{                          // husk: clawed shade
+  ctx.beginPath();ctx.ellipse(0,2,15,21,0,0,7);ctx.fill();ctx.stroke();
+  ctx.strokeStyle=u.color;ctx.lineWidth=3.4;
+  for(const sx of[-1,1])for(let i=0;i<3;i++){
+   ctx.beginPath();ctx.moveTo(sx*13,8+i*6);ctx.lineTo(sx*24,2+i*7);ctx.stroke();}
+  ctx.fillStyle="#ffd23d";ctx.beginPath();ctx.arc(-5,-10,3,0,7);ctx.arc(5,-10,3,0,7);ctx.fill();
+ }
+ ctx.restore();
+}
+function drawUnit(u,now){
+ if(!u.alive&&u.rx===u.x&&u.ry===u.y)return;
+ const cx=tileCx(u.rx),cy=tileCy(u.ry);
+ ctx.fillStyle="#00000055";ctx.beginPath();ctx.ellipse(cx,cy+27,24,7,0,0,7);ctx.fill();
+ ctx.strokeStyle=u.side==="hero"?"#38e1ff":"#ff5468";ctx.lineWidth=3;
+ ctx.beginPath();ctx.ellipse(cx,cy+26,25,8,0,0,7);ctx.stroke();
+ if(G.selected===u){
+  ctx.strokeStyle="#ffffff";ctx.lineWidth=3;
+  ctx.beginPath();ctx.ellipse(cx,cy+26,30+3*Math.sin(now/160),10,0,0,7);ctx.stroke();
+ }
+ ctx.globalAlpha=u.acted&&u.side==="hero"?0.45:1;
+ drawUnitShape(u,cx,cy-4,1,now);
+ ctx.globalAlpha=1;
+ if(u.flash>0){ctx.fillStyle="rgba(255,60,60,"+(u.flash*0.45)+")";
+  ctx.beginPath();ctx.arc(cx,cy-4,27,0,7);ctx.fill();u.flash=Math.max(0,u.flash-0.04);}
+ // name + hp bar, big enough to read in a thumbnail
+ text(u.name,cx,cy-46,14,"#ffffff","center");
+ const bw=52,bx=cx-bw/2,by=cy+32;
+ ctx.fillStyle="#0a0f22cc";rr(bx-2,by-2,bw+4,13,5);ctx.fill();
+ ctx.fillStyle=u.hp>u.maxhp*0.35?"#3ddc84":"#ff5468";
+ rr(bx,by,bw*clamp(u.hp/u.maxhp,0,1),9,4);ctx.fill();
+ text(u.hp+"/"+u.maxhp,cx,by+4.5,11,"#ffffff","center");
+ if(u.side==="hero"&&u.cd===0&&!u.acted)text("★",cx+30,cy-46,15,"#ffd23d","center");
+}
+function drawBoard(now){
+ for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)drawTerrainTile(x,y,now);
+ const sel=G.selected;
+ if(sel&&G.phase==="player"&&!G.busy){
+  if(!sel.moved){
+   for(const t of reachableTiles(sel).values()){
+    if(t.x===sel.x&&t.y===sel.y)continue;
+    ctx.fillStyle="#38e1ff38";rr(BX+t.x*TILE+5,BY+t.y*TILE+5,TILE-10,TILE-10,10);ctx.fill();
+    ctx.fillStyle="#38e1ff";ctx.beginPath();ctx.arc(tileCx(t.x),tileCy(t.y),5,0,7);ctx.fill();
+   }
+  }
+  for(const t of legalTargets(sel,G.abilityMode)){
+   const px=BX+t.x*TILE,py=BY+t.y*TILE;
+   ctx.strokeStyle=G.abilityMode?"#ffd23d":"#ff5468";ctx.lineWidth=4;
+   for(const[cx,cy,sx,sy]of[[px+6,py+6,1,1],[px+TILE-6,py+6,-1,1],[px+6,py+TILE-6,1,-1],[px+TILE-6,py+TILE-6,-1,-1]]){
+    ctx.beginPath();ctx.moveTo(cx+sx*16,cy);ctx.lineTo(cx,cy);ctx.lineTo(cx,cy+sy*16);ctx.stroke();
+   }
+   text("⇄",tileCx(t.x),py+14,20,"#ffd23d","center");
+  }
+ }
+ // enemy intent arrows: who they will hit, for how much, and the swap
+ if(G.phase==="player"){
+  let intentIdx=0;
+  for(const f of foes()){
+   const plan=G.intents.get(f.id);intentIdx++;
+   if(!plan||!plan.target)continue;
+   const x1=tileCx(f.rx),y1=tileCy(f.ry)-30,x2=tileCx(plan.target.rx),y2=tileCy(plan.target.ry)-30;
+   ctx.strokeStyle="#ff546899";ctx.lineWidth=2.4;ctx.setLineDash([6,5]);
+   ctx.beginPath();ctx.moveTo(x1,y1);
+   ctx.quadraticCurveTo((x1+x2)/2,Math.min(y1,y2)-34,x2,y2);ctx.stroke();ctx.setLineDash([]);
+   const mx=clamp((x1+x2)/2,70,BX+COLS*TILE-70),my=Math.min(y1,y2)-26-(intentIdx%3)*17;
+   ctx.fillStyle="#7a0e24";rr(mx-34,my-12,68,24,12);ctx.fill();
+   ctx.strokeStyle="#ff5468";ctx.lineWidth=1.6;ctx.stroke();
+   text("⚔ "+plan.dmg+(plan.kills?" KILL":"")+" ⇄",mx,my+1,13,"#ffffff","center");
+  }
+ }
+ const sorted=[...G.units].sort((a,b)=>a.ry-b.ry);
+ for(const u of sorted)drawUnit(u,now);
+ // hover / keyboard cursor
+ const cur=G.usingKeys?G.cursor:G.hover;
+ if(cur&&inBoard(cur.x,cur.y)&&G.phase==="player"){
+  ctx.strokeStyle="#ffffff";ctx.lineWidth=2.6;
+  rr(BX+cur.x*TILE+3,BY+cur.y*TILE+3,TILE-6,TILE-6,10);ctx.stroke();
+ }
+ // particles + floating numbers
+ for(const p of G.particles){
+  ctx.globalAlpha=clamp(p.life,0,1);ctx.fillStyle=p.color;
+  ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,7);ctx.fill();
+ }
+ ctx.globalAlpha=1;
+ for(const f of G.floaters){
+  const age=(now-f.t0)/1100;
+  if(age<1){ctx.globalAlpha=1-age;text(f.text,f.x,f.y-age*44,24,f.color,"center");}
+ }
+ ctx.globalAlpha=1;
+ G.particles=G.particles.filter(p=>(p.life-=0.022)>0);
+ for(const p of G.particles){p.x+=p.vx;p.y+=p.vy;p.vy+=0.05;}
+ G.floaters=G.floaters.filter(f=>now-f.t0<1100);
+}
+
+function addButton(id,x,y,w,h,label,sub,enabled,color){
+ G.buttons.push({id,x,y,w,h,enabled});
+ rr(x,y,w,h,12);
+ ctx.fillStyle=enabled?(color||"#2456c8"):"#232f57";ctx.fill();
+ ctx.strokeStyle=enabled?"#ffffff88":"#ffffff22";ctx.lineWidth=1.6;ctx.stroke();
+ text(label,x+w/2,y+(sub?h/2-10:h/2),19,enabled?"#ffffff":"#7183b3","center");
+ if(sub)text(sub,x+w/2,y+h/2+14,13,enabled?"#dbe6ff":"#5a6a96","center","normal");
+}
+function hoverPreview(){
+ const sel=G.selected,cur=G.usingKeys?G.cursor:G.hover;
+ if(!sel||!cur)return null;
+ const t=unitAt(cur.x,cur.y);
+ if(t&&legalTargets(sel,G.abilityMode).includes(t))return {type:"attack",target:t};
+ if(!sel.moved&&reachableTiles(sel).has(key(cur.x,cur.y))&&!(cur.x===sel.x&&cur.y===sel.y))
+  return {type:"move",x:cur.x,y:cur.y};
+ return null;
+}
+function drawPanel(now){
+ const x=PANEL_X,y=BY;
+ ctx.fillStyle="#16224a";rr(x,y,PANEL_W,ROWS*TILE,16);ctx.fill();
+ ctx.strokeStyle="#38e1ff44";ctx.lineWidth=2;ctx.stroke();
+ let cy=y+30;
+ const sel=G.selected;
+ if(sel){
+  drawUnitShape(sel,x+52,cy+16,1.05,now);
+  text(sel.name+" · "+sel.title,x+96,cy,26,"#ffffff");
+  text("HP "+sel.hp+"/"+sel.maxhp+"   DMG "+sel.dmg+"   MOVE "+sel.move+
+       "   RANGE "+sel.minR+(sel.maxR>sel.minR?"-"+sel.maxR:""),x+96,cy+30,17,"#c9d6ff","left","normal");
+  text(sel.moved?"Moved — now attack (you will SWAP) or Wait.":
+       "Click a blue tile to move, or a red foe to strike + SWAP.",
+       x+24,cy+66,16,"#38e1ff","left","normal");
+  cy+=84;
+  const pv=hoverPreview();
+  if(pv&&pv.type==="attack"){
+   const t=pv.target;
+   ctx.fillStyle="#2a1440";rr(x+16,cy,PANEL_W-32,78,12);ctx.fill();
+   ctx.strokeStyle="#ffd23d";ctx.lineWidth=2;ctx.stroke();
+   if(G.abilityMode&&sel.mend){
+    text("MEND SWAP: "+t.name+" heals +"+Math.min(5,t.maxhp-t.hp),x+32,cy+20,20,"#3ddc84");
+    text(sel.name+" takes "+t.name+"'s tile, "+t.name+" takes "+sel.name+"'s. ⇄",x+32,cy+50,16,"#ffffff","left","normal");
+   }else{
+    const d=damagePreview(sel,t,G.abilityMode);
+    text("STRIKE "+t.name+": "+d.total+" damage"+(d.kills?" — KILL!":""),x+32,cy+20,21,d.kills?"#ffd23d":"#ffffff");
+    text(d.parts.map(p=>p.label+" "+(p.v>0?"+":"")+p.v).join(" · "),x+32,cy+42,15,"#c9d6ff","left","normal");
+    const landT=TERRAIN_NAME[terrainAt(t.x,t.y)],landS=TERRAIN_NAME[terrainAt(sel.x,sel.y)];
+    text("Then ⇄ swap: "+sel.name+" → "+landT+" tile · "+t.name+" → "+landS+" tile",
+         x+32,cy+63,15,"#ffd23d","left","normal");
+   }
+   cy+=88;
+  }else if(pv&&pv.type==="move"){
+   ctx.fillStyle="#12304d";rr(x+16,cy,PANEL_W-32,52,12);ctx.fill();
+   text("Move to "+TERRAIN_NAME[terrainAt(pv.x,pv.y)]+" tile — then strike + swap from there.",
+        x+32,cy+26,16,"#c9d6ff","left","normal");
+   cy+=64;
+  }
+ }else{
+  text(G.phase==="player"?"Choose a hero":"Enemies are moving…",x+24,cy,26,"#ffffff");
+  text("Blue = move · Red corners = strike (always swaps ⇄)",x+24,cy+32,16,"#38e1ff","left","normal");
+  cy+=62;
+ }
+ // enemy intents: the whole enemy plan, face up
+ text("ENEMY INTENT — next phase, face up:",x+24,cy,17,"#ff8a9a");cy+=23;
+ for(const f of foes()){
+  const plan=G.intents.get(f.id);
+  ctx.fillStyle=f.color;ctx.beginPath();ctx.arc(x+34,cy,7,0,7);ctx.fill();
+  const line=!plan?f.name+" …":
+   plan.target?f.name+" ⚔ "+plan.target.name+" for "+plan.dmg+(plan.kills?" (KILL!)":"")+" then ⇄ swap":
+   f.name+" advances toward your heroes";
+  text(line,x+50,cy,16.5,"#ffffff","left","normal");
+  cy+=23;if(cy>y+ROWS*TILE-170)break;
+ }
+ // battle log
+ cy=Math.max(cy+6,y+ROWS*TILE-182);
+ ctx.fillStyle="#0d1734";rr(x+16,cy,PANEL_W-32,84,12);ctx.fill();
+ let ly=cy+17;
+ for(const line of G.log.slice(-3)){text(line,x+30,ly,14.5,"#a9bce8","left","normal");ly+=23;}
+ // action buttons
+ const by=y+ROWS*TILE-78;
+ const canAct=!!sel&&G.phase==="player"&&!G.busy;
+ addButton("ability",x+16,by,196,62,
+   sel?"★ "+sel.ability:"★ Ability",
+   sel?(sel.cd>0?"ready in "+sel.cd+" rounds":sel.abilityText):"select a hero",
+   canAct&&sel.cd===0,G.abilityMode?"#b8860b":"#6d2b9e");
+ addButton("wait",x+222,by,120,62,"Wait","end hero",canAct,"#33477e");
+ addButton("undo",x+352,by,80,62,"Undo","move",canAct&&!!G.movedFrom,"#33477e");
+ addButton("end",x+442,by,82,62,"END","turn ⏎",G.phase==="player"&&!G.busy,"#177a45");
+}
+function drawBottomBar(){
+ ctx.fillStyle="#0d1734";rr(28,650,1224,56,14);ctx.fill();
+ text("Mouse: select hero → move → strike (⇄ swap)     Keys: 1/2/3 hero · Arrows+Enter · Tab next · Q ability · E end turn · Esc undo · M mute · R restart",
+      640,678,16,"#a9bce8","center","normal");
+}
+function drawBanner(now){
+ if(!G.banner)return;
+ const age=(now-G.banner.t0)/2400;
+ if(age>=1){G.banner=null;return;}
+ ctx.globalAlpha=age<0.15?age/0.15:age>0.8?(1-age)/0.2:1;
+ ctx.fillStyle="#0a0f22d9";rr(190,268,900,150,20);ctx.fill();
+ ctx.strokeStyle="#ffd23d";ctx.lineWidth=3;ctx.stroke();
+ text(G.banner.big,640,318,52,"#ffd23d","center");
+ text(G.banner.small,640,372,21,"#ffffff","center","normal");
+ ctx.globalAlpha=1;
+}
+function drawTitle(now){
+ drawBackground(now);
+ text("⇄",640,108,74,"#ffd23d","center");
+ text("SWAP STRIKE",640,182,84,"#ffffff","center");
+ text("A turn-based tactics game where EVERY attack trades places.",640,232,24,"#38e1ff","center","normal");
+ text("Melee, arrows, killing blows, healing, enemy strikes — all of them swap the two tiles.",640,264,19,"#c9d6ff","center","normal");
+ const cards=[
+  ["STEAL THE COVER","Hit a foe standing in cover:\nyou land in their cover,\nthey land exposed.","#38e1ff"],
+  ["DUMP THEM ON LAVA","Strike from beside lava and\nyour foe is swapped onto\nyour burning tile. -2!","#ff8a3d"],
+  ["READ THE INTENT","Every enemy shows its target\nand damage before it moves.\nPlan the swap, break the plan.","#ff5468"],
+ ];
+ cards.forEach((c,i)=>{
+  const x=150+i*350;
+  ctx.fillStyle="#16224a";rr(x,306,320,150,16);ctx.fill();
+  ctx.strokeStyle=c[2];ctx.lineWidth=2.4;ctx.stroke();
+  text(c[0],x+160,336,21,c[2],"center");
+  c[1].split("\n").forEach((l,j)=>text(l,x+160,372+j*26,16.5,"#dbe6ff","center","normal"));
+ });
+ HERO_DEFS.forEach((d,i)=>{
+  const u=makeUnit(d,"hero",0,0);u.id=i+1;
+  drawUnitShape(u,420+i*220,522,1.25,now);
+  text(d.name+" · "+d.title,420+i*220,572,17,"#ffffff","center");
+  text("DMG "+d.dmg+" · RNG "+d.minR+(d.maxR>d.minR?"-"+d.maxR:"")+" · ★ "+d.ability,420+i*220,596,13.5,"#8fa3d9","center","normal");
+ });
+ addButton("start",490,622,300,64,"▶  START — Mission 1","3 missions · boss at the end",true,"#177a45");
+}
+function drawEndScreen(now){
+ drawBoard(now);drawPanel(now);drawTopBar();drawBottomBar();
+ ctx.fillStyle="#0a0f22c9";ctx.fillRect(0,0,W,H);
+ const win=G.screen==="victory"||G.screen==="clear";
+ text(G.screen==="victory"?"🏆 THE COURT IS YOURS!":G.screen==="clear"?"MISSION CLEAR!":"YOUR HEROES FALL",
+      640,240,56,win?"#ffd23d":"#ff5468","center");
+ const stars=G.screen==="victory"?(G.swaps>=18?"★★★":G.swaps>=10?"★★☆":"★☆☆"):"";
+ if(stars)text(stars+"  master of the swap",640,296,26,"#ffffff","center");
+ text("Foes defeated: "+G.kills+"    Swaps traded: "+G.swaps+"    Round reached: "+G.round,
+      640,344,21,"#c9d6ff","center","normal");
+ text(win?"Position was the weapon — and you wielded every tile.":
+          "Tip: read the intent arrows, steal cover, and swap wounded heroes away.",
+      640,384,18,"#8fa3d9","center","normal");
+ if(G.screen==="clear")
+  addButton("next",470,430,340,66,"▶  NEXT MISSION","heroes recover +6 HP",true,"#177a45");
+ else
+  addButton("again",470,430,340,66,"↻  PLAY AGAIN","from Mission 1",true,"#2456c8");
+}
+function render(now){
+ G.buttons=[];
+ ctx.save();
+ if(G.shake>0){ctx.translate((Math.random()-0.5)*G.shake,(Math.random()-0.5)*G.shake);G.shake*=0.82;if(G.shake<0.4)G.shake=0;}
+ if(G.screen==="title")drawTitle(now);
+ else if(G.screen==="battle"){
+  drawBackground(now);drawTopBar();drawBoard(now);drawPanel(now);drawBottomBar();drawBanner(now);
+ }else drawEndScreen(now);
+ ctx.restore();
+ requestAnimationFrame(render);
+}
+
+// ---------- input: mouse + keyboard ----------
+function canvasPos(ev){
+ const r=cv.getBoundingClientRect();
+ return {x:(ev.clientX-r.left)*W/r.width,y:(ev.clientY-r.top)*H/r.height};
+}
+function tileFromPos(p){
+ const x=Math.floor((p.x-BX)/TILE),y=Math.floor((p.y-BY)/TILE);
+ return inBoard(x,y)?{x,y}:null;
+}
+async function clickTile(t){
+ if(G.screen!=="battle"||G.phase!=="player"||G.busy||!t)return;
+ const u=unitAt(t.x,t.y),sel=G.selected;
+ if(sel&&u&&legalTargets(sel,G.abilityMode).includes(u)){
+  G.abilityModeUsed=G.abilityMode;await heroAttack(u);return;
+ }
+ if(u&&u.side==="hero"&&!u.acted){
+  G.selected=u;G.movedFrom=null;G.abilityMode=false;sfx.select();return;
+ }
+ if(sel&&!sel.moved){
+  const reach=reachableTiles(sel);
+  if(reach.has(key(t.x,t.y))&&!(t.x===sel.x&&t.y===sel.y)){
+   G.busy=true;G.movedFrom={x:sel.x,y:sel.y};
+   const path=pathTo(reach,t.x,t.y);
+   sel.x=t.x;sel.y=t.y;sel.moved=true;
+   await animateMove(sel,path);
+   G.busy=false;refreshIntents();
+   logLine(sel.name+" moves — strike to swap, or Wait.");
+   return;
+  }
+ }
+ if(sel&&u===sel)waitHero();
+}
+cv.addEventListener("mousemove",ev=>{G.hover=tileFromPos(canvasPos(ev));G.usingKeys=false;});
+cv.addEventListener("click",async ev=>{
+ const p=canvasPos(ev);
+ for(const b of G.buttons){
+  if(b.enabled&&p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h){pressButton(b.id);return;}
+ }
+ await clickTile(tileFromPos(p));
+});
+function pressButton(id){
+ if(id==="start"){G.kills=0;G.swaps=0;startMission(0,false);}
+ else if(id==="next")startMission(G.mission+1,true);
+ else if(id==="again"){G.kills=0;G.swaps=0;startMission(0,false);}
+ else if(id==="end")endPlayerPhase();
+ else if(id==="wait")waitHero();
+ else if(id==="undo")undoMove();
+ else if(id==="ability"&&G.selected&&G.selected.cd===0){G.abilityMode=!G.abilityMode;sfx.select();}
+}
+function undoMove(){
+ const sel=G.selected;
+ if(!sel||!G.movedFrom||G.busy)return;
+ sel.x=G.movedFrom.x;sel.y=G.movedFrom.y;sel.rx=sel.x;sel.ry=sel.y;
+ sel.moved=false;G.movedFrom=null;refreshIntents();sfx.select();
+}
+document.addEventListener("keydown",async ev=>{
+ const k=ev.key.toLowerCase();
+ if(k==="m"){G.muted=!G.muted;return;}
+ if(G.screen==="title"&&(k==="enter"||k===" ")){pressButton("start");return;}
+ if((G.screen==="victory"||G.screen==="defeat")&&(k==="enter"||k==="r")){pressButton("again");return;}
+ if(G.screen==="clear"&&k==="enter"){pressButton("next");return;}
+ if(G.screen!=="battle")return;
+ if(k==="r"){G.kills=0;G.swaps=0;startMission(0,false);return;}
+ if(G.phase!=="player"||G.busy)return;
+ if(["1","2","3"].includes(k)){
+  const h=heroes()[Number(k)-1];
+  if(h&&!h.acted){G.selected=h;G.movedFrom=null;G.abilityMode=false;G.cursor={x:h.x,y:h.y};sfx.select();}
+ }else if(k==="tab"){
+  ev.preventDefault();
+  const ready=heroes().filter(h=>!h.acted);
+  if(ready.length){
+   const i=G.selected?ready.indexOf(G.selected):-1;
+   G.selected=ready[(i+1)%ready.length];G.movedFrom=null;G.abilityMode=false;
+   G.cursor={x:G.selected.x,y:G.selected.y};sfx.select();
+  }
+ }else if(k.startsWith("arrow")||"wasd".includes(k)){
+  G.usingKeys=true;
+  const d={arrowleft:[-1,0],a:[-1,0],arrowright:[1,0],d:[1,0],arrowup:[0,-1],w:[0,-1],arrowdown:[0,1],s:[0,1]}[k];
+  if(d){G.cursor.x=clamp(G.cursor.x+d[0],0,COLS-1);G.cursor.y=clamp(G.cursor.y+d[1],0,ROWS-1);ev.preventDefault();}
+ }else if(k==="enter"||k===" "){ev.preventDefault();await clickTile({...G.cursor});}
+ else if(k==="q")pressButton("ability");
+ else if(k==="e")endPlayerPhase();
+ else if(k==="escape"){if(G.abilityMode)G.abilityMode=false;else undoMove();}
+});
+// ---------- staged screenshot states (real gameplay, set up deterministically) ----------
+function stageShot(name){
+ G.muted=true;
+ if(name==="cover"){            // Mission 2: Bram about to steal the Brute's lava-side tile
+  startMission(1,false);G.banner=null;G.round=3;G.swaps=7;G.kills=2;
+  const[bram,lyra,pip]=heroes(),[h1,brute,sp1,h2,sp2]=foes();
+  Object.assign(bram,{x:5,y:3,rx:5,ry:3,hp:13});
+  Object.assign(lyra,{x:2,y:2,rx:2,ry:2,hp:9});
+  Object.assign(pip,{x:3,y:5,rx:3,ry:5,hp:10});
+  Object.assign(brute,{x:6,y:3,rx:6,ry:3,hp:11});
+  Object.assign(h1,{x:7,y:0,rx:7,ry:0,hp:9});
+  Object.assign(sp1,{x:8,y:1,rx:8,ry:1,hp:7});
+  Object.assign(h2,{x:7,y:6,rx:7,ry:6,hp:5});
+  Object.assign(sp2,{x:8,y:5,rx:8,ry:5,hp:7});
+  G.selected=bram;G.hover={x:6,y:3};
+  G.log=["Lyra hits Spitter for 4 and they SWAP places ⇄","Pip mends Lyra (+5) and swaps tiles ⇄",
+         "Brute strikes Bram — swap!","— Round 3: your move. Intents updated. —"];
+  refreshIntents();
+ }else if(name==="swap"){       // frozen mid-swap: archer and foe crossing trails
+  startMission(0,false);G.banner=null;G.round=2;G.swaps=4;G.kills=1;
+  const[bram,lyra,pip]=heroes(),[h1,h2,sp,h3]=foes();
+  Object.assign(bram,{x:3,y:5,rx:3,ry:5,hp:14});
+  Object.assign(lyra,{x:5,y:3,rx:5,ry:3,hp:11});
+  Object.assign(pip,{x:2,y:1,rx:2,ry:1,hp:8});
+  Object.assign(h1,{x:7,y:1,rx:7,ry:1,hp:9});
+  Object.assign(h2,{x:7,y:5,rx:7,ry:5,hp:4});
+  Object.assign(sp,{x:2,y:3,rx:2,ry:3,hp:3});   // spitter already swapped to Lyra's old tile
+  Object.assign(h3,{x:6,y:3,rx:6,ry:3,hp:9});
+  lyra.rx=4.1;lyra.ry=2.45;sp.rx=3.4;sp.ry=3.35; // mid-arc, crossing
+  for(let i=0;i<26;i++){
+   G.particles.push({x:tileCx(2.4+i*0.11),y:tileCy(3.3-Math.sin(i/25*Math.PI)*0.55),
+     vx:0,vy:0,life:0.95,color:i%2?"#3ddc84":"#c86bff",r:4.5});
+  }
+  G.floaters.push({x:tileCx(2),y:tileCy(3)-52,text:"-4 ⇄ SWAP!",color:"#ffd23d",t0:performance.now()});
+  G.selected=bram;G.hover={x:6,y:3};
+  G.log=["Lyra shoots Spitter across the yard —","and they SWAP places ⇄","Arrows swap too. So do killing blows."];
+  refreshIntents();
+ }else if(name==="boss"){       // Mission 3: Warden enraged, Lyra ability range shown
+  startMission(2,false);G.banner=null;G.round=5;G.swaps=13;G.kills=6;
+  const[bram,lyra,pip]=heroes(),[warden,h1,sp,h2]=foes();
+  Object.assign(bram,{x:4,y:3,rx:4,ry:3,hp:9});
+  Object.assign(lyra,{x:2,y:3,rx:2,ry:3,hp:8});
+  Object.assign(pip,{x:3,y:5,rx:3,ry:5,hp:10});
+  Object.assign(warden,{x:6,y:3,rx:6,ry:3,hp:13});
+  Object.assign(h1,{x:6,y:1,rx:6,ry:1,hp:9});
+  Object.assign(sp,{x:8,y:3,rx:8,ry:3,hp:7});
+  Object.assign(h2,{x:6,y:5,rx:6,ry:5,hp:5});
+  G.selected=lyra;G.abilityMode=true;G.hover={x:6,y:3};
+  G.log=["The WARDEN summons a Husk!","Bram hits WARDEN for 7 and they SWAP places ⇄",
+         "WARDEN is enraged (+2 damage)!","— Round 5: your move. Intents updated. —"];
+  refreshIntents();
+ }else if(name==="intent"){     // Mission 1 opening: intents face up, archer range
+  startMission(0,false);G.banner=null;G.round=1;
+  const[bram,lyra,pip]=heroes();
+  Object.assign(bram,{x:3,y:4,rx:3,ry:4});
+  Object.assign(lyra,{x:4,y:1,rx:4,ry:1});
+  Object.assign(pip,{x:2,y:3,rx:2,ry:3});
+  G.selected=lyra;G.hover={x:7,y:1};
+  G.log=["Mission 1: Gatehouse Yard","Every attack swaps tiles — even arrows, even kills.",
+         "Red arrows = enemy intent. Break their plan."];
+  refreshIntents();
+ }
+}
+// ---------- self-test of the swap rules (?selftest=1) ----------
+function runSelfTest(){
+ const out=[];const eq=(name,a,b)=>out.push((JSON.stringify(a)===JSON.stringify(b)?"PASS ":"FAIL ")+name+" = "+JSON.stringify(a));
+ startMission(0,false);G.banner=null;
+ const[bram,lyra,pip]=heroes();
+ // 1. melee swap
+ let husk=foes()[0];Object.assign(bram,{x:5,y:1});Object.assign(husk,{x:6,y:1,hp:9});
+ applySwapStrike(bram,husk,false);
+ eq("melee attacker takes target tile",[bram.x,bram.y],[6,1]);
+ eq("melee target takes attacker tile",[husk.x,husk.y],[5,1]);
+ eq("melee damage vs cover (5-2)",husk.hp,6);
+ // 2. archer swap at range 3
+ let sp=foes().find(f=>f.kind==="spitter");Object.assign(bram,{x:0,y:6});Object.assign(lyra,{x:3,y:1});Object.assign(sp,{x:6,y:1,hp:7});
+ eq("archer can target range 3",legalTargets(lyra,false).includes(sp),true);
+ applySwapStrike(lyra,sp,false);
+ eq("archer swaps across the board",[lyra.x,sp.x],[6,3]);
+ // 3. killing blow still swaps
+ Object.assign(bram,{x:5,y:5});let h2=foes()[1];Object.assign(h2,{x:6,y:5,hp:3});
+ applySwapStrike(bram,h2,false);
+ eq("killing blow: target dead hp="+h2.hp,h2.alive,false);
+ eq("killing blow: attacker on dead target tile",[bram.x,bram.y],[6,5]);
+ // 4. mend swap heals and trades tiles
+ Object.assign(pip,{x:2,y:2});Object.assign(bram,{x:3,y:2,hp:10});
+ applySwapStrike(pip,bram,true);
+ eq("mend heals 5",bram.hp,15);
+ eq("mend swaps tiles",[pip.x,bram.x],[3,2]);
+ // 5. cover reduces damage; attacker steals the cover tile
+ startMission(0,false);G.banner=null;
+ const[b2,l2,p2]=heroes();let h3=foes()[0];Object.assign(p2,{x:0,y:6});Object.assign(l2,{x:0,y:3});
+ Object.assign(b2,{x:2,y:2});Object.assign(h3,{x:2,y:1,hp:9}); // h3 on cover (2,1)
+ eq("cover preview -2",damagePreview(b2,h3,false).total,3);
+ applySwapStrike(b2,h3,false);
+ eq("attacker steals cover tile",terrainAt(b2.x,b2.y),"C");
+ // 6. lava landing burns the swapped foe (mission 2)
+ startMission(1,false);G.banner=null;
+ const[b3]=heroes();let brute=foes().find(f=>f.kind==="brute");
+ Object.assign(b3,{x:5,y:3});Object.assign(brute,{x:6,y:3,hp:17}); // Bram stands ON lava, Brute on floor
+ applySwapStrike(b3,brute,false);
+ eq("foe dumped on lava takes extra 2",brute.hp,17-5-2);
+ eq("attacker escapes lava tile",[b3.x,b3.y],[6,3]);
+ // 7. enemy AI plan attacks and would swap
+ startMission(0,false);G.banner=null;
+ const[bb]=heroes();let hh=foes()[0];
+ Object.assign(bb,{x:6,y:1});Object.assign(hh,{x:7,y:1});
+ const plan=evaluateEnemyPlan(hh);
+ eq("enemy intent targets adjacent hero",plan.target===bb,true);
+ applySwapStrike(hh,bb,false);
+ eq("enemy attack swaps too",[hh.x,bb.x],[6,7]);
+ // 8. boss enrage in preview
+ startMission(2,false);G.banner=null;
+ const warden=foes().find(f=>f.boss),[b4]=heroes();
+ Object.assign(warden,{x:6,y:3,hp:10});Object.assign(b4,{x:5,y:3});
+ eq("enraged warden preview 6+2",damagePreview(warden,b4,false).total,8);
+ const div=document.createElement("div");div.id="selftest";document.body.appendChild(div);
+ const finish=()=>{
+  const passed=out.filter(l=>l.startsWith("PASS")).length;
+  document.title="SELFTEST "+passed+"/"+out.length+(passed===out.length?" PASS":" FAIL");
+  div.textContent=out.join("\n");
+ };
+ // 9. full enemy phase: foes move, strike, swap, then round 2 begins
+ startMission(0,false);G.banner=null;
+ const[b5]=heroes();let h5=foes()[0];
+ Object.assign(b5,{x:6,y:1,hp:16});Object.assign(h5,{x:7,y:1});
+ const hpBefore=b5.hp;
+ endPlayerPhase();
+ setTimeout(()=>{
+  eq("enemy phase completes to round 2",[G.phase,G.round],["player",2]);
+  eq("enemy strike swapped hero out of cover tile",[b5.x===6,b5.hp<hpBefore],[false,true]);
+  finish();
+ },9000);
+ finish();
+}
+// ---------- boot ----------
+const params=new URLSearchParams(location.search);
+if(params.has("selftest"))runSelfTest();
+else if(params.get("shot"))stageShot(params.get("shot"));
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
